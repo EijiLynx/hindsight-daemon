@@ -1,0 +1,12 @@
+# Changelog
+
+All notable changes to this project are documented here. The format loosely follows [Keep a Changelog](https://keepachangelog.com/).
+
+## [0.11.0] - 2026-12-19
+
+- Initial public repository snapshot of the `hindsight-daemon` Hermes plugin.
+- Isolated Hindsight environment management (full and slim install profiles, snapshots, upgrade and rollback).
+- Model synchronization with Hermes, provider presets, failover chains and per-task LLMs.
+- Hermes Desktop UI: dashboard tabs, settings pages, command palette actions, composer memory bar and context-menu memory actions.
+- Memory bank, Memory Defense, insights, usage, LLM traces and logs.
+- Added portable `install.py` and made the default isolated environment path machine-independent.
