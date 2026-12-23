@@ -6,6 +6,18 @@ Current version: **0.11.0**
 
 ---
 
+## Why This Plugin Exists
+
+This plugin started from a simple goal: run Hermes and its memory system entirely on local models, with no cloud LLM calls.
+
+My machine has a 12 GB VRAM GPU, which is not a lot to begin with. Running Hermes and Hindsight as two separate LLM clients meant two models competing for the same VRAM — and in practice I could not keep two models loaded at once. Starting memory work caused one model to be offloaded while the other loaded; switching back caused another round of unload/reload. Even using the same model on both sides could trigger the same problem when the two clients used different context lengths, because the runtime kept them as separate loaded instances. Every switch added latency, thrashed GPU memory, and made the local setup unreliable for day-to-day use.
+
+`hindsight-daemon` exists to fix that: Hermes and Hindsight share one uniform local model. The plugin keeps Hindsight's LLM in sync with whichever model Hermes is using, so memory extraction, recall and consolidation run against the model that is already loaded instead of demanding a second resident model. On a tight consumer GPU that is the difference between a local memory system that constantly stalls and one that stays practical.
+
+Sharing one model across an agent and its memory service is useful on any memory-constrained machine, so I am sharing this in the hope it helps others working with similar hardware — and anyone else running Hermes and Hindsight locally.
+
+---
+
 ## Features
 
 - **Isolated Hindsight runtime** — the daemon and its packages (`hindsight-all` / `hindsight-embed` / `fastmcp`) live in a separate virtualenv, never in the Hermes venv. Hermes talks to the daemon over HTTP only, so Hermes updates and Hindsight installs cannot break each other.
