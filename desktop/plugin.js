@@ -39,7 +39,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
 
 const PLUGIN_ID = 'hindsight-daemon'
-const VERSION = '0.11.0'
+const VERSION = '0.11.1'
 const ROUTE = '/hindsight'
 const MUTED = { color: 'var(--ui-text-secondary)' }
 const BORDER = { borderColor: 'var(--ui-stroke-secondary)' }

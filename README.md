@@ -2,7 +2,7 @@
 
 A Hermes plugin that runs the [Hindsight](https://github.com/vectorize-io/hindsight) memory daemon from an **isolated Python environment**, keeps the daemon's LLM in sync with the model Hermes is using, and adds a full management UI to Hermes Desktop.
 
-Current version: **0.11.0**
+Current version: **0.11.1**
 
 ---
 
@@ -212,6 +212,7 @@ The plugin keeps this in managed `local_external` mode, pointing Hermes at `http
 - `env-snapshots/` — package snapshots used for rollback
 
 LLM API keys are read from `<hermes-home>/.env`; they are not stored in this repository or in `settings.json`.
+Subscription-authenticated providers such as OpenAI Codex and Claude Code use their isolated login instead of a static API key, so stale keys from a previously selected provider are not forwarded.
 
 ### REST API
 

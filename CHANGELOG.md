@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. The format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.11.1] - 2026-12-29
+
+- Preserve the configured model API-key environment variable when Hermes records an active model for the same endpoint.
+- Do not forward stale static API keys to subscription-authenticated providers.
+
 ## [0.11.0] - 2026-12-19
 
 - Initial public repository snapshot of the `hindsight-daemon` Hermes plugin.

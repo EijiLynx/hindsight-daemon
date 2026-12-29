@@ -317,6 +317,7 @@ def cmd_status(hermes_home: Path) -> int:
     print(f"Desktop    : {desktop_target}")
     if desktop_target.is_dir():
         marker_path = desktop_target / PACKAGE_MARKER
+        desktop_plugin = desktop_target / "plugin.js"
         if marker_path.is_file():
             try:
                 marker = json.loads(marker_path.read_text(encoding="utf-8-sig"))
@@ -325,6 +326,12 @@ def cmd_status(hermes_home: Path) -> int:
                 print(f"  installed  : yes (unreadable marker: {exc})")
         else:
             print("  installed  : yes (no .hermes-package.json marker)")
+        if not desktop_plugin.is_file():
+            print("  plugin.js   : missing")
+        elif _sha256(REPO_ROOT / "desktop" / "plugin.js") == _sha256(desktop_plugin):
+            print("  plugin.js   : matches checkout")
+        else:
+            print("  plugin.js   : differs from checkout")
     else:
         print("  installed  : no")
 

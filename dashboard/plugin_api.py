@@ -1,4 +1,4 @@
-"""hindsight-daemon backend v0.11.0, mounted at /api/plugins/hindsight-daemon/.
+"""hindsight-daemon backend v0.11.1, mounted at /api/plugins/hindsight-daemon/.
 
 The Hindsight daemon and UI run from an ISOLATED Python environment, never from the
 Hermes venv. Hermes talks to the daemon over HTTP only (hindsight/config.json ->
@@ -40,7 +40,7 @@ except Exception:  # local import tests outside the dashboard
 
 router = APIRouter()
 
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 PLUGIN_ID = "hindsight-daemon"
 DEFAULT_DAEMON_PORT = 9177
 UI_PORT_OFFSET = 10000
@@ -462,6 +462,13 @@ def _hermes_model() -> Dict[str, Any]:
     if isinstance(entry, dict):
         current["base_url"] = current["base_url"] or str(entry.get("base_url") or "")
         key_env = entry.get("key_env") or entry.get("api_key_env")
+    if not key_env:
+        key_env = _key_env_for(current["provider"], current["base_url"])
+    if not key_env and model.get("key_env"):
+        same_endpoint = (bool(default["base_url"]) and
+                         _norm_endpoint(current["base_url"]) == _norm_endpoint(default["base_url"]))
+        if current == default or same_endpoint:
+            key_env = model["key_env"]
     return {**current, "key_env": key_env, "origin": "last_used" if active.get("model") else "default"}
 
 
@@ -614,10 +621,11 @@ def _map_to_hindsight(sel: Dict[str, Any]) -> Dict[str, Any]:
             "reason": f"Provider '{provider}' has no base_url and no known Hindsight mapping; pick a preset manually."}
 
 
-# Lanes whose auth is ambient/rotated (never a static key in .env): AWS SigV4 via the
-# boto3 credential chain, Google ADC / service-account files. The plugin must not
-# forward any static key to them.
-_NON_STATIC_AUTH_PROVIDERS = frozenset({"bedrock", "vertexai", "antigravity"})
+# Lanes whose auth is ambient or subscription-based rather than a static API key.
+# A stale key from another provider can override or invalidate their own credentials.
+_NON_STATIC_AUTH_PROVIDERS = frozenset(
+    {"bedrock", "vertexai", "antigravity", "claude-code", "openai-codex"}
+)
 
 
 def _env_key_declared(key: str) -> bool:
@@ -635,6 +643,8 @@ def _env_key_declared(key: str) -> bool:
 
 
 def _llm_api_key(hcfg: Dict[str, Any], desired: Dict[str, Any]) -> str:
+    if str(desired.get("llm_provider") or "").lower() in _NON_STATIC_AUTH_PROVIDERS:
+        return ""
     # The provider's own key wins over the generic override and any stale
     # llm_api_key from the previously selected provider in the hindsight config.
     if desired.get("key_env"):
@@ -647,11 +657,6 @@ def _llm_api_key(hcfg: Dict[str, Any], desired: Dict[str, Any]) -> str:
         key = _env(key_env)
         if key:
             return key
-    # Lanes with non-static auth (AWS SigV4, Google ADC/service account): send no
-    # credentials at all — not even a stale key left in the hindsight config by a
-    # previously selected provider.
-    if str(desired.get("llm_provider") or "").lower() in _NON_STATIC_AUTH_PROVIDERS:
-        return ""
     key = hcfg.get("llm_api_key") or hcfg.get("llmApiKey") or _env("HINDSIGHT_LLM_API_KEY")
     base = str(desired.get("llm_base_url") or "")
     if not key and base and urllib.parse.urlparse(base).hostname in LOCAL_HOSTS:
