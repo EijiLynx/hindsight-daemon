@@ -1,6 +1,6 @@
 manifest_version: 1
 name: hindsight-daemon
-version: 0.11.1
+version: 0.11.2
 description: "Runs the Hindsight memory daemon from an isolated Python env, keeps its LLM in sync with the selected Hermes model, and optionally embeds the Hindsight UI."
 provides_hooks:
   - on_session_start

@@ -2,7 +2,7 @@
 
 A Hermes plugin that runs the [Hindsight](https://github.com/vectorize-io/hindsight) memory daemon from an **isolated Python environment**, keeps the daemon's LLM in sync with the model Hermes is using, and adds a full management UI to Hermes Desktop.
 
-Current version: **0.11.1**
+The current version is defined in [plugin.yaml](plugin.yaml) and is used by the backend and installed desktop plugin.
 
 ---
 
@@ -25,7 +25,7 @@ Sharing one model across an agent and its memory service is useful on any memory
 - **Many LLM backends** — follow Hermes, Ollama, Unsloth Studio, LM Studio, llama.cpp, LiteLLM, custom OpenAI-compatible endpoints, OpenAI (Chat Completions and Responses), Anthropic Claude, Claude Code, OpenAI Codex, Antigravity, AWS Bedrock and Google Vertex AI.
 - **Failover and per-task models** — an ordered multi-LLM failover chain with cooldowns, plus separate model pinning per memory operation.
 - **Daemon lifecycle management** — auto-start, manual start/stop/restart, idle shutdown (default 60 minutes), a watcher process that stops the daemon when Hermes exits, log rotation, version snapshots, upgrades and rollback, and environment repair.
-- **Memory and bank controls** — memory health/insights, bank behavior, extraction rules, sensitive-data "Memory Defense" (`off` / `redact` / `block`), scoped reflect directives, dry-run extraction, re-embedding, and memory status/retain/recall tools.
+- **Memory and bank controls** — memory health/insights, retry failed background jobs, bank behavior, extraction rules, sensitive-data "Memory Defense" (`off` / `redact` / `block`), scoped reflect directives, dry-run extraction, re-embedding, and memory status/retain/recall tools.
 - **Usage, traces and logs** — LLM usage panels, per-call LLM traces, daemon/UI logs with clear-log actions.
 - **Embedded Hindsight Control Plane UI** — starts/stops the Hindsight web UI from the plugin when `hindsight-embed[server]` is available.
 - **Hermes Desktop integration** — sidebar page and settings pages, command-palette actions, a composer context-menu item ("Remember this in Hindsight" / "Search Hindsight for this"), and a composer memory bar.
@@ -177,8 +177,8 @@ Common keys (defaults are defined in `DEFAULT_SETTINGS` in `dashboard/plugin_api
 | `auto_start` | `true` | Start the daemon when Hermes starts |
 | `follow_hermes_model` | `true` | Use the model Hermes last called |
 | `override` | `null` | Pinned `{preset, model, base_url}` when not following Hermes |
-| `daemon_port` | `9177` | Local daemon port |
-| `profile` | `hermes` | Hindsight profile name (also names the pg0 instance) |
+| `daemon_port` | `9177` for the default profile; a stable separate port for a new named profile | Local daemon port |
+| `profile` | Active Hermes profile name (`hermes` for the default profile) | Hindsight profile name (also names the pg0 instance) |
 | `hindsight_env` | `null` | Isolated venv path; falls back to `HINDSIGHT_EMBED_VENV` then the platform default |
 | `packages` | `["hindsight-all", "hindsight-embed", "fastmcp"]` | Packages installed into the isolated environment |
 | `config_mode` | `managed_external` | Avoids Hermes launching Hindsight from its own venv |
@@ -202,6 +202,26 @@ Additional advanced settings cover embeddings, reranking, decision models, per-t
 
 The plugin keeps this in managed `local_external` mode, pointing Hermes at `http://127.0.0.1:<daemon_port>` and syncing `llm_provider`, `llm_model` and `llm_base_url` with the selected model. `hindsight/config.json` is backed up before changes.
 
+### Control Plane UI
+
+Use **Hindsight → Control Plane → Start & embed UI** to start the UI against the daemon for the active Hermes profile. The Desktop preview uses Hermes' sandboxed Browser frame; if that frame does not render in a particular Desktop build, choose **Open in browser**. The UI URL shown in the card is the address discovered from the running UI, not an assumed port.
+
+The standalone npm Control Plane does not require a global install: `npx` downloads/runs the UI package. It does **not** install or start the Hindsight API. Start the plugin-managed daemon first, then point the standalone UI at the `api_url` in the active profile's `hindsight/config.json` (normally the daemon's `http://127.0.0.1:<daemon_port>` URL):
+
+```powershell
+npx @vectorize-io/hindsight-control-plane --api-url http://127.0.0.1:9177
+```
+
+Replace `9177` with the active profile's `daemon_port` if it differs from the default. The npm UI's own port (default `9999`) is only where the web page listens; do not use it as `--api-url`. Using the active Hermes profile's API URL is what makes that UI show the banks belonging to the daemon started by Hermes.
+
+### Hermes profiles and existing memory
+
+Each Hermes profile has its own Hermes home, plugin settings, and `hindsight/config.json`. Enable the plugin in every Hermes profile where you want to use it. On first start, a new Hermes profile gets a matching Hindsight profile and its own managed daemon port; an existing Hindsight profile environment and any explicit saved `profile` or `daemon_port` are preserved. **Full/Slim** in Environment & Upgrades is only the Python package bundle, not a Hermes or Hindsight data profile.
+
+If memory appears missing after switching profiles, check the old Hermes profile's `hindsight/config.json` for its Hindsight `profile` and `bank_id`. Hindsight's embedded database is separate from the Hermes home, under `%USERPROFILE%\.pg0\instances\hindsight-embed-<profile>` on Windows (and `~/.pg0/instances/hindsight-embed-<profile>` elsewhere); profile environment files are under `%USERPROFILE%\.hindsight\profiles\<profile>.env`. Reinstalling or changing Full/Slim does not move or delete this data. The Memory Health and Bank Settings selectors list discovered banks and fall back to an existing bank if the configured bank ID is absent. If the new Hermes profile should use the old memory, copy the old plugin's `profile` and `daemon_port` values from its `plugin-data/hindsight-daemon/settings.json` into the new profile's settings; otherwise, leave the new profile isolated.
+
+**Dismiss failed jobs** hides the currently failed operation entries from Memory Health in that Hermes profile and selected bank; it does not delete Hindsight operation records or any memories. New or retried failures remain visible. **Restore dismissed jobs** brings the hidden entries back. The Hindsight operations API cannot immediately delete terminal failed records; to prune old records automatically, set `HINDSIGHT_API_OPERATION_RETENTION_DAYS` to a positive number in the Hindsight profile/daemon environment and restart the daemon. This is age-based cleanup, not an immediate clear.
+
 ### Runtime files under `plugin-data/hindsight-daemon/`
 
 - `settings.json` — plugin settings
@@ -223,7 +243,7 @@ Base path: `/api/plugins/hindsight-daemon/`
 | Lifecycle | `/status`, `/ensure`, `/daemon/{action}`, `/ui/start`, `/ui/stop` |
 | Models | `/models`, `/model/smoke`, `/model/apply`, `/failover`, `/tasks` |
 | Memory | `/bank`, `/bank/dry-run`, `/bank/directives/{action}`, `/memory/status`, `/memory/retain`, `/memory/recall` |
-| Observability | `/insights`, `/insights/{kind}`, `/usage`, `/traces`, `/logs`, `/logs/clear` |
+| Observability | `/insights`, `/insights/{kind}`, `/insights/failed/dismiss`, `/insights/failed/restore`, `/usage`, `/traces`, `/logs`, `/logs/clear` |
 | Environment | `/env`, `/env/create`, `/deps/repair`, `/reembed`, `/versions`, `/versions/diff`, `/versions/{action}` |
 | Settings | `/settings` |
 

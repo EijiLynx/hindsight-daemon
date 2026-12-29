@@ -1,4 +1,4 @@
-"""hindsight-daemon backend v0.11.1, mounted at /api/plugins/hindsight-daemon/.
+"""hindsight-daemon backend, mounted at /api/plugins/hindsight-daemon/.
 
 The Hindsight daemon and UI run from an ISOLATED Python environment, never from the
 Hermes venv. Hermes talks to the daemon over HTTP only (hindsight/config.json ->
@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -40,7 +41,15 @@ except Exception:  # local import tests outside the dashboard
 
 router = APIRouter()
 
-VERSION = "0.11.1"
+_PLUGIN_MANIFEST = Path(__file__).resolve().parent.parent / "plugin.yaml"
+_VERSION_MATCH = re.search(
+    r"^version:\s*[\"']?([^\"'\s#]+)",
+    _PLUGIN_MANIFEST.read_text(encoding="utf-8"),
+    re.MULTILINE,
+)
+if not _VERSION_MATCH:
+    raise RuntimeError(f"Plugin version is missing from {_PLUGIN_MANIFEST}")
+VERSION = _VERSION_MATCH.group(1)
 PLUGIN_ID = "hindsight-daemon"
 DEFAULT_DAEMON_PORT = 9177
 UI_PORT_OFFSET = 10000
@@ -225,8 +234,44 @@ def _data_dir() -> Path:
     return path
 
 
+def _hindsight_profile_env(profile: str) -> Path:
+    root = Path(os.environ.get("HINDSIGHT_HOME") or (Path.home() / ".hindsight")).expanduser()
+    return root / "profiles" / f"{profile}.env"
+
+
+def _hindsight_profile_port(profile: str) -> Optional[int]:
+    try:
+        for line in _hindsight_profile_env(profile).read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.strip().partition("=")
+            if not sep or key.strip() != "HINDSIGHT_API_PORT":
+                continue
+            port = int(value.split("#", 1)[0].strip().strip('"').strip("'"))
+            return port if 1 <= port <= 65535 else None
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return None
+
+
+def _hermes_profile_name() -> str:
+    home = _hermes_home()
+    return home.name if home.parent.name.casefold() == "profiles" and home.name else "hermes"
+
+
+def _default_daemon_port(profile: str) -> int:
+    if profile == "hermes":
+        return DEFAULT_DAEMON_PORT
+    return 20000 + zlib.crc32(profile.casefold().encode("utf-8")) % 30000
+
+
 def _settings() -> Dict[str, Any]:
-    return {**DEFAULT_SETTINGS, **_read_json(_data_dir() / "settings.json")}
+    saved = _read_json(_data_dir() / "settings.json")
+    settings = {**DEFAULT_SETTINGS, **saved}
+    profile = str(saved.get("profile") or _hermes_profile_name())
+    if not saved.get("profile"):
+        settings["profile"] = profile
+    if not saved.get("daemon_port"):
+        settings["daemon_port"] = _hindsight_profile_port(profile) or _default_daemon_port(profile)
+    return settings
 
 
 def _save_settings(settings: Dict[str, Any]) -> None:
@@ -913,7 +958,7 @@ def _auto_configure(settings: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]
 # ───────────────────────── daemon / UI ─────────────────────────
 
 def _profile(hcfg: Dict[str, Any], settings: Dict[str, Any]) -> str:
-    return str(hcfg.get("profile") or settings.get("profile") or "hermes")
+    return str(hcfg.get("profile") or settings.get("profile") or _hermes_profile_name())
 
 
 def _daemon_url(hcfg: Dict[str, Any], settings: Dict[str, Any]) -> str:
@@ -1174,6 +1219,18 @@ def _daemon_env_extra(settings: Dict[str, Any]) -> Dict[str, str]:
     return env
 
 
+def _ensure_hindsight_profile(exe: str, profile: str, port: int,
+                              env: Dict[str, str]) -> Dict[str, Any]:
+    if not _ID_RE.match(profile):
+        return {"ok": False, "error": f"Invalid Hindsight profile name: {profile!r}."}
+    if _hindsight_profile_env(profile).is_file():
+        return {"ok": True, "created": False}
+    code, out, err = _run([exe, "profile", "create", profile, "--port", str(int(port))], 60, env)
+    if code != 0:
+        return {"ok": False, "error": f"Could not initialize Hindsight profile '{profile}': {_safe(err or out)}"}
+    return {"ok": True, "created": True}
+
+
 def _start_daemon(hcfg: Dict[str, Any], settings: Dict[str, Any], desired: Dict[str, Any],
                   restart: bool = False) -> Dict[str, Any]:
     exe = _find_exe("hindsight-embed")
@@ -1186,6 +1243,12 @@ def _start_daemon(hcfg: Dict[str, Any], settings: Dict[str, Any], desired: Dict[
     env.update(_task_llm_env(hcfg, settings))
     auth_env, auth_notes = _auth_isolation_env(settings)
     env.update(auth_env)
+    initialized = _ensure_hindsight_profile(
+        exe, profile, int(settings.get("daemon_port") or DEFAULT_DAEMON_PORT), env)
+    if not initialized["ok"]:
+        return initialized
+    if initialized["created"]:
+        auth_notes.append(f"Created Hindsight profile '{profile}' on port {settings.get('daemon_port') or DEFAULT_DAEMON_PORT}.")
     if restart:
         _run([exe, "-p", profile, "daemon", "stop"], 60, env)
         time.sleep(1.0)
@@ -1238,7 +1301,7 @@ def _pg0_stop_command(hcfg: Dict[str, Any], settings: Dict[str, Any]) -> Optiona
         return None
     profile = _profile(hcfg, settings)
     override = os.environ.get("HINDSIGHT_EMBED_API_DATABASE_URL") or ""
-    profile_env = Path.home() / ".hindsight" / "profiles" / f"{profile}.env"
+    profile_env = _hindsight_profile_env(profile)
     try:
         for line in profile_env.read_text(encoding="utf-8").splitlines():
             key, sep, value = line.strip().partition("=")
@@ -1272,32 +1335,57 @@ def _ui_port(daemon_url: str, settings: Dict[str, Any]) -> int:
     return port + UI_PORT_OFFSET
 
 
+def _local_ui_url(url: str) -> Optional[str]:
+    try:
+        parsed = urllib.parse.urlparse(str(url or ""))
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+        "localhost", "127.0.0.1", "::1", "0.0.0.0", "::"
+    } or not port:
+        return None
+    return f"{parsed.scheme}://127.0.0.1:{port}"
+
+
 def _start_ui(hcfg: Dict[str, Any], settings: Dict[str, Any]) -> Dict[str, Any]:
     exe = _find_exe("hindsight-embed")
     if not exe:
         return {"ok": False, "error": "hindsight-embed not found in isolated env."}
+    profile = _profile(hcfg, settings)
     port = _ui_port(_daemon_url(hcfg, settings), settings)
     url = f"http://127.0.0.1:{port}"
+    running_ui = _state.get("ui_url") or {}
+    running_url = _local_ui_url(running_ui.get("url")) if running_ui.get("profile") == profile else None
+    if running_url and _port_open(urllib.parse.urlparse(running_url).port):
+        return {"ok": True, "url": running_url, "already_running": True}
     if _port_open(port):
+        _state["ui_url"] = {"profile": profile, "url": url}
         return {"ok": True, "url": url, "already_running": True}
     log_path = _data_dir() / "ui.log"
     log = open(log_path, "ab")
-    proc = subprocess.Popen(
-        [exe, "-p", _profile(hcfg, settings), "ui", "start"],
-        env=_base_env(), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        creationflags=(NO_WINDOW | NEW_GROUP) if IS_WINDOWS else 0,
-        start_new_session=not IS_WINDOWS,
-    )
+    try:
+        proc = subprocess.Popen(
+            [exe, "-p", profile, "ui", "start"],
+            env=_base_env(), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            creationflags=(NO_WINDOW | NEW_GROUP) if IS_WINDOWS else 0,
+            start_new_session=not IS_WINDOWS,
+        )
+    finally:
+        log.close()
     _state["ui_proc"] = proc
     deadline = time.time() + 30
     while time.time() < deadline:
         if _port_open(port):
+            _state["ui_url"] = {"profile": profile, "url": url}
             return {"ok": True, "url": url}
         try:
             for found in _urls_in(log_path.read_text(encoding="utf-8", errors="replace")[-4000:]):
-                p = urllib.parse.urlparse(found).port
-                if p and _port_open(p):
-                    return {"ok": True, "url": found.replace("0.0.0.0", "127.0.0.1")}
+                found_url = _local_ui_url(found)
+                found_port = urllib.parse.urlparse(found_url).port if found_url else None
+                if found_url and found_port and _port_open(found_port):
+                    _state["ui_url"] = {"profile": profile, "url": found_url}
+                    return {"ok": True, "url": found_url}
         except Exception:
             pass
         if proc.poll() is not None and proc.returncode not in (0, None):
@@ -1316,7 +1404,38 @@ def _stop_ui(hcfg: Dict[str, Any], settings: Dict[str, Any]) -> Dict[str, Any]:
     if exe:
         _run([exe, "-p", _profile(hcfg, settings), "ui", "stop"], 30)
     _state["ui_proc"] = None
+    _state.pop("ui_url", None)
     return {"ok": True}
+
+
+def _ui_status(hcfg: Dict[str, Any], settings: Dict[str, Any], daemon_url: str) -> Dict[str, Any]:
+    default_port = _ui_port(daemon_url, settings)
+    default_url = f"http://127.0.0.1:{default_port}"
+    profile = _profile(hcfg, settings)
+    candidates = []
+    running_ui = _state.get("ui_url") or {}
+    if running_ui.get("profile") == profile:
+        candidates.append(running_ui.get("url"))
+    candidates.append(default_url)
+    try:
+        log_path = _data_dir() / "ui.log"
+        if log_path.is_file():
+            candidates.extend(_urls_in(log_path.read_text(encoding="utf-8", errors="replace")[-4000:]))
+    except OSError:
+        pass
+
+    seen = set()
+    for candidate in candidates:
+        url = _local_ui_url(candidate)
+        port = urllib.parse.urlparse(url).port if url else None
+        if url and port and port not in seen:
+            seen.add(port)
+            if _port_open(port):
+                _state["ui_url"] = {"profile": profile, "url": url}
+                return {"port": port, "url": url, "running": True}
+    if (running_ui.get("profile") == profile):
+        _state.pop("ui_url", None)
+    return {"port": default_port, "url": default_url, "running": False}
 
 
 # ───────────────────────── lifecycle: idle shutdown + stop with Hermes ─────────────────────────
@@ -1549,19 +1668,70 @@ def _llm_usage(api: str, since_iso: str, window_days: int) -> Dict[str, Any]:
             "sample": {"used": sum(r["calls"] for r in by_model), "total": sampled}}
 
 
+def _failed_dismissal_store() -> Dict[str, Any]:
+    stored = _read_json(_data_dir() / "failed-operation-dismissals.json")
+    return stored if isinstance(stored, dict) else {}
+
+
+def _failed_dismissal_entries(profile: str, bank_id: str) -> Dict[str, str]:
+    stored = _failed_dismissal_store()
+    profile_entries = stored.get(profile)
+    bank_entries = profile_entries.get(bank_id) if isinstance(profile_entries, dict) else None
+    return bank_entries if isinstance(bank_entries, dict) else {}
+
+
+def _visible_failed_operations(profile: str, bank_id: str,
+                               operations: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
+    dismissed = _failed_dismissal_entries(profile, bank_id)
+    visible = []
+    hidden = 0
+    for operation in operations:
+        operation_id = str(operation.get("id") or "")
+        updated_at = str(operation.get("updated_at") or "")
+        if operation_id and operation_id in dismissed and str(dismissed[operation_id] or "") == updated_at:
+            hidden += 1
+        else:
+            visible.append(operation)
+    return visible, hidden
+
+
+def _fetch_failed_operations(api: str) -> Tuple[int, List[Dict[str, Any]], Optional[int], Any]:
+    operations: List[Dict[str, Any]] = []
+    offset = 0
+    total: Optional[int] = None
+    limit = 100
+    while True:
+        query = urllib.parse.urlencode({
+            "status": "failed", "limit": limit, "offset": offset, "exclude_parents": "true"
+        })
+        code, body = _hs_json(f"{api}/operations?{query}", timeout=30.0)
+        if code != 200 or not isinstance(body, dict):
+            return code or 502, [], total, body
+        page = [operation for operation in body.get("operations") or [] if isinstance(operation, dict)]
+        page_total = body.get("total")
+        if isinstance(page_total, int) and not isinstance(page_total, bool) and page_total >= 0:
+            total = page_total
+        operations.extend(page)
+        offset += len(page)
+        if not page or (total is not None and offset >= total) or (total is None and len(page) < limit):
+            break
+    return 200, operations, total, body
+
+
 def _insights(bank: Optional[str] = None, refresh: bool = False) -> Dict[str, Any]:
     settings = _settings()
     hcfg = _read_json(_hs_config_path())
     bank_id = bank or str(hcfg.get("bank_id") or "hermes")
     if not _ID_RE.match(bank_id):
         return {"ok": False, "error": f"Invalid bank id: {bank_id!r}"}
+    profile = _profile(hcfg, settings)
     cached = _state.get("insights") or {}
-    if not refresh and cached.get("bank_id") == bank_id and time.time() - cached.get("at", 0) < INSIGHTS_TTL:
+    if (not refresh and cached.get("profile") == profile and cached.get("bank_id") == bank_id
+            and time.time() - cached.get("at", 0) < INSIGHTS_TTL):
         return cached["data"]
 
     base = _daemon_url(hcfg, settings).rstrip("/")
     health_code, health = _hs_json(f"{base}/health", timeout=5.0)
-    profile = _profile(hcfg, settings)
     pg0 = Path.home() / ".pg0" / "instances" / f"hindsight-embed-{profile}"
     database = {"status": (health or {}).get("database") if health_code == 200 else None,
                 "embedded_path": str(pg0) if pg0.is_dir() else None, "size_bytes": _dir_size(pg0)}
@@ -1571,8 +1741,11 @@ def _insights(bank: Optional[str] = None, refresh: bool = False) -> Dict[str, An
         data["warnings"].append("The daemon is not running; start it to see memory health.")
         return data
 
-    _, banks = _hs_json(f"{base}/v1/default/banks")
-    data["banks"] = sorted(str(b.get("bank_id")) for b in (banks or {}).get("banks") or [] if b.get("bank_id"))
+    banks = _bank_ids(base)
+    data["banks"] = banks
+    if bank is None and bank_id not in banks and banks:
+        bank_id = banks[0]
+        data["bank_id"] = bank_id
     api = f"{base}/v1/default/banks/{urllib.parse.quote(bank_id, safe='')}"
     code, stats = _hs_json(f"{api}/stats")
     if code == 404:
@@ -1598,10 +1771,15 @@ def _insights(bank: Optional[str] = None, refresh: bool = False) -> Dict[str, An
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - window * 86400))
     data["llm"] = _llm_usage(api, since, window)
 
-    _, failed = _hs_json(f"{api}/operations?status=failed&limit=20")
-    data["failed_operations"] = [
+    _, failed = _hs_json(f"{api}/operations?status=failed&limit=20&exclude_parents=true")
+    failed_total = failed.get("total") if isinstance(failed, dict) else None
+    if isinstance(failed_total, int) and not isinstance(failed_total, bool) and failed_total >= 0:
+        data["bank"]["failed_operations"] = failed_total
+    failed_operations = [
         {k: op.get(k) for k in ("id", "operation_type", "document_id", "error_message", "retry_count", "updated_at")}
         for op in (failed or {}).get("operations") or []]
+    data["failed_operations"], _ = _visible_failed_operations(profile, bank_id, failed_operations)
+    data["dismissed_failed_count"] = len(_failed_dismissal_entries(profile, bank_id))
 
     # A retain still in flight also shows 0 units; skip fresh documents while work is pending.
     busy = bool(stats.get("pending_operations"))
@@ -1624,7 +1802,7 @@ def _insights(bank: Optional[str] = None, refresh: bool = False) -> Dict[str, An
         days = data["llm"]["window_days"]
         data["warnings"].append(f"{data['llm']['errors']} memory-LLM call(s) failed in the last "
                                 f"{'day' if days == 1 else f'{days} days'}.")
-    _state["insights"] = {"bank_id": bank_id, "at": time.time(), "data": data}
+    _state["insights"] = {"profile": profile, "bank_id": bank_id, "at": time.time(), "data": data}
     return data
 
 
@@ -1643,6 +1821,62 @@ def _insights_action(kind: str, bank: Optional[str], item_id: str) -> Dict[str, 
         return {"ok": True, "result": body}
     detail = body.get("detail") if isinstance(body, dict) else None
     return {"ok": False, "error": f"Hindsight returned {code or 'no response'}: {detail or body or ''}".strip()}
+
+
+def _insights_clear_failed(bank: Optional[str]) -> Dict[str, Any]:
+    hcfg = _read_json(_hs_config_path())
+    settings = _settings()
+    bank_id = bank or str(hcfg.get("bank_id") or "hermes")
+    if not _ID_RE.match(bank_id):
+        return {"ok": False, "dismissed": 0, "error": "Invalid bank id."}
+    profile = _profile(hcfg, settings)
+    api = (f"{_daemon_url(hcfg, settings).rstrip('/')}/v1/default/banks/"
+           f"{urllib.parse.quote(bank_id, safe='')}")
+    code, operations, _, body = _fetch_failed_operations(api)
+    if code != 200:
+        return {"ok": False, "dismissed": 0, "error": _hs_error(code, body)}
+
+    store = _failed_dismissal_store()
+    profile_entries = store.setdefault(profile, {})
+    if not isinstance(profile_entries, dict):
+        profile_entries = store[profile] = {}
+    entries = profile_entries.setdefault(bank_id, {})
+    if not isinstance(entries, dict):
+        entries = profile_entries[bank_id] = {}
+    dismissed = 0
+    for operation in operations:
+        operation_id = str(operation.get("id") or "")
+        if operation_id:
+            entries[operation_id] = str(operation.get("updated_at") or "")
+            dismissed += 1
+    _write_json(_data_dir() / "failed-operation-dismissals.json", store)
+    _state.pop("insights", None)
+    return {
+        "ok": True,
+        "dismissed": dismissed,
+        "notes": ["Failed jobs are hidden in this Hermes profile only; Hindsight records and memories were not changed."],
+    }
+
+
+def _insights_restore_failed(bank: Optional[str]) -> Dict[str, Any]:
+    hcfg = _read_json(_hs_config_path())
+    settings = _settings()
+    bank_id = bank or str(hcfg.get("bank_id") or "hermes")
+    if not _ID_RE.match(bank_id):
+        return {"ok": False, "restored": 0, "error": "Invalid bank id."}
+    profile = _profile(hcfg, settings)
+    store = _failed_dismissal_store()
+    profile_entries = store.get(profile)
+    entries = profile_entries.get(bank_id) if isinstance(profile_entries, dict) else None
+    restored = len(entries) if isinstance(entries, dict) else 0
+    if isinstance(profile_entries, dict):
+        profile_entries.pop(bank_id, None)
+        if not profile_entries:
+            store.pop(profile, None)
+    _write_json(_data_dir() / "failed-operation-dismissals.json", store)
+    _state.pop("insights", None)
+    return {"ok": True, "restored": restored,
+            "notes": ["Dismissed failed jobs are visible again; Hindsight records and memories were not changed."]}
 
 
 def _hs_send(url: str, method: str, payload: Any = None, timeout: float = 30.0) -> Tuple[int, Any]:
@@ -1702,16 +1936,31 @@ BANK_EDITABLE = (*_MISSION_KEYS, *_DISPOSITION_KEYS, *_BOOL_KEYS, *_INT_KEYS,
                  "retain_extraction_mode", "memory_defense")
 
 
-def _bank_api(bank: Optional[str]) -> Tuple[Optional[str], str, str]:
-    """(error, bank_id, bank API base)."""
+def _bank_ids(base: str) -> List[str]:
+    code, body = _hs_json(f"{base.rstrip('/')}/v1/default/banks")
+    if code != 200 or not isinstance(body, dict):
+        return []
+    return sorted({
+        str(item.get("bank_id"))
+        for item in body.get("banks") or []
+        if isinstance(item, dict) and item.get("bank_id") and _ID_RE.match(str(item["bank_id"]))
+    })
+
+
+def _bank_api(bank: Optional[str]) -> Tuple[Optional[str], str, str, List[str]]:
+    """(error, bank_id, bank API base, discovered bank ids)."""
     hcfg = _read_json(_hs_config_path())
     bank_id = bank or str(hcfg.get("bank_id") or "hermes")
     if not _ID_RE.match(bank_id):
-        return f"Invalid bank id: {bank_id!r}", bank_id, ""
+        return f"Invalid bank id: {bank_id!r}", bank_id, "", []
     base = _daemon_url(hcfg, _settings()).rstrip("/")
     if not _probe_hindsight(base)["healthy"]:
-        return "The daemon is not running; start it to edit bank settings.", bank_id, ""
-    return None, bank_id, f"{base}/v1/default/banks/{urllib.parse.quote(bank_id, safe='')}"
+        return "The daemon is not running; start it to edit bank settings.", bank_id, "", []
+    banks = _bank_ids(base)
+    if not bank and bank_id not in banks and banks:
+        bank_id = banks[0]
+    api = f"{base}/v1/default/banks/{urllib.parse.quote(bank_id, safe='')}"
+    return None, bank_id, api, banks
 
 
 def _defense_view(policy: Any) -> Dict[str, Any]:
@@ -1725,19 +1974,20 @@ def _defense_view(policy: Any) -> Dict[str, Any]:
 
 
 def _bank_settings(bank: Optional[str]) -> Dict[str, Any]:
-    error, bank_id, api = _bank_api(bank)
+    error, bank_id, api, banks = _bank_api(bank)
     if error:
         return {"ok": False, "error": error}
     code, cfg = _hs_json(f"{api}/config")
     if code == 404:
-        return {"ok": False, "error": f"Bank '{bank_id}' does not exist yet."}
+        return {"ok": False, "bank_id": bank_id, "banks": banks,
+                "error": f"Bank '{bank_id}' does not exist yet."}
     if code != 200:
         return {"ok": False, "error": _hs_error(code, cfg)}
     resolved, overrides = cfg.get("config") or {}, cfg.get("overrides") or {}
     # active_only defaults to true upstream, which would hide (and strand) switched-off directives.
     _, directives = _hs_json(f"{api}/directives?limit=200&active_only=false")
     return {
-        "ok": True, "bank_id": bank_id,
+        "ok": True, "bank_id": bank_id, "banks": banks,
         "values": {k: resolved.get(k) for k in BANK_EDITABLE if k != "memory_defense"},
         "overridden": sorted(k for k in overrides if k in BANK_EDITABLE),
         "memory_defense": _defense_view(resolved.get("memory_defense")),
@@ -1830,7 +2080,7 @@ def _clean_bank_updates(raw: Dict[str, Any], current_policy: Any = None) -> Tupl
 
 
 def _update_bank(bank: Optional[str], raw: Dict[str, Any]) -> Dict[str, Any]:
-    error, bank_id, api = _bank_api(bank)
+    error, bank_id, api, _ = _bank_api(bank)
     if error:
         return {"ok": False, "error": error}
     _, current_cfg = _hs_json(f"{api}/config")
@@ -1851,7 +2101,7 @@ def _update_bank(bank: Optional[str], raw: Dict[str, Any]) -> Dict[str, Any]:
 
 def _dry_run_extract(bank: Optional[str], raw: Dict[str, Any]) -> Dict[str, Any]:
     """Preview candidate fact extraction via POST /memories/dry-run-extract without persisting anything."""
-    error, bank_id, api = _bank_api(bank)
+    error, bank_id, api, _ = _bank_api(bank)
     if error:
         return {"ok": False, "error": error}
     content = str((raw or {}).get("content") or "").strip()
@@ -1886,7 +2136,7 @@ def _dry_run_extract(bank: Optional[str], raw: Dict[str, Any]) -> Dict[str, Any]
 
 
 def _directive(bank: Optional[str], action: str, directive_id: Optional[str], raw: Dict[str, Any]) -> Dict[str, Any]:
-    error, bank_id, api = _bank_api(bank)
+    error, bank_id, api, _ = _bank_api(bank)
     if error:
         return {"ok": False, "error": error}
     if directive_id is not None and not _ID_RE.match(directive_id):
@@ -2080,10 +2330,11 @@ def _detect_install_profile(settings: Dict[str, Any], deps: Optional[Dict[str, A
     return "full"
 
 
-def _install_specs(settings: Dict[str, Any], version: Optional[str], profile: Optional[str] = None) -> List[str]:
+def _install_specs(settings: Dict[str, Any], version: Optional[str],
+                   install_profile: Optional[str] = None) -> List[str]:
     """Core packages pinned together to one version, plus any extra packages from settings."""
     extras = [p for p in settings.get("packages") or DEFAULT_PACKAGES if not _CORE_RE.match(p)]
-    chosen = profile if profile in INSTALL_PROFILES else _detect_install_profile(settings)
+    chosen = install_profile if install_profile in INSTALL_PROFILES else _detect_install_profile(settings)
     core = SLIM_PACKAGES if chosen == "slim" else CORE_PACKAGES
     pin = f"=={version}" if version else ""
     return [f"{p}{pin}" for p in core] + extras
@@ -2228,17 +2479,17 @@ def _env_change(settings: Dict[str, Any], install: List[str], label: str) -> Dic
     return {"ok": True, "notes": notes, "output": log}
 
 
-def _upgrade(version: Optional[str], profile: Optional[str] = None) -> Dict[str, Any]:
+def _upgrade(version: Optional[str], install_profile: Optional[str] = None) -> Dict[str, Any]:
     with _lock:  # ensure ticks back off (non-blocking acquire) while the env is replaced
         settings = _settings()
         target = version or _pypi_versions().get("latest")
         if not target or not re.fullmatch(r"\d+(\.\d+)*", target):
             return {"ok": False, "error": "No valid target version."}
-        chosen_profile = (profile or "").strip().lower()
+        chosen_profile = (install_profile or "").strip().lower()
         if chosen_profile and chosen_profile not in INSTALL_PROFILES:
             return {"ok": False, "error": f"install_profile must be one of {', '.join(INSTALL_PROFILES)}."}
         effective_profile = chosen_profile or _detect_install_profile(settings)
-        specs = _install_specs(settings, target, profile=effective_profile)
+        specs = _install_specs(settings, target, install_profile=effective_profile)
         install_args = ["install", *specs]
         result = _env_change(settings, install_args, f"Install {target} ({effective_profile})")
         if result.get("ok"):
@@ -2267,7 +2518,7 @@ def _rollback(name: str) -> Dict[str, Any]:
             version = deps_now.get("hindsight-all") or deps_now.get("hindsight-api-slim")
             prof = "slim" if deps_now.get("hindsight-api-slim") and not deps_now.get("hindsight-all") else "full"
             settings["install_profile"] = prof
-            settings["packages"] = _install_specs(settings, version, profile=prof)
+            settings["packages"] = _install_specs(settings, version, install_profile=prof)
             _save_settings(settings)
         return result
 
@@ -2375,7 +2626,7 @@ def _status() -> Dict[str, Any]:
     desired = _map_to_hindsight(sel)
     daemon_url = _daemon_url(hcfg, settings)
     probe = _probe_hindsight(daemon_url)
-    ui_port = _ui_port(daemon_url, settings)
+    ui = _ui_status(hcfg, settings, daemon_url)
     deps = _deps()
     env = deps["env"]
     memory_provider = (cfg.get("memory") or {}).get("provider") if isinstance(cfg.get("memory"), dict) else None
@@ -2420,7 +2671,7 @@ def _status() -> Dict[str, Any]:
         "env": env,
         "daemon": {**probe, "running": probe["healthy"], "idle_stopped": _idle_stopped(),
                    "manually_stopped": _manual_marker().exists()},
-        "ui": {"port": ui_port, "url": f"http://127.0.0.1:{ui_port}", "running": _port_open(ui_port)},
+        "ui": ui,
         "selection": {k: v for k, v in sel.items() if k != "key_env"},
         "hindsight_llm": {k: hcfg.get(k) for k in ("llm_provider", "llm_model", "llm_base_url")},
         "desired_llm": {k: desired.get(k) for k in ("llm_provider", "llm_model", "llm_base_url", "supported", "reason")},
@@ -2567,6 +2818,21 @@ def insights_action(kind: str, id: str = Query(...), bank: Optional[str] = Query
     if kind not in {"retry", "reprocess"}:
         return {"ok": False, "error": f"unknown action {kind}"}
     return _insights_action(kind, bank, id)
+
+
+@router.api_route("/insights/failed/clear", methods=["POST"])
+def insights_clear_failed(bank: Optional[str] = Query(None)) -> Dict[str, Any]:
+    return _insights_clear_failed(bank)
+
+
+@router.api_route("/insights/failed/dismiss", methods=["POST"])
+def insights_dismiss_failed(bank: Optional[str] = Query(None)) -> Dict[str, Any]:
+    return _insights_clear_failed(bank)
+
+
+@router.api_route("/insights/failed/restore", methods=["POST"])
+def insights_restore_failed(bank: Optional[str] = Query(None)) -> Dict[str, Any]:
+    return _insights_restore_failed(bank)
 
 
 # ───────────────────────── usage, capabilities and traces ─────────────────────────
@@ -3185,14 +3451,14 @@ def update_settings(
     llm_max_concurrent: Optional[int] = Query(None, ge=1, le=256),
     llm_timeout_seconds: Optional[int] = Query(None, ge=30, le=3600),
     llm_cache_affinity: Optional[str] = Query(None),
-    llm_strict_schema: Optional[bool] = Query(None),
+    llm_strict_schema: Optional[str] = Query(None),
     embedding_provider: Optional[str] = Query(None),
     embedding_model: Optional[str] = Query(None),
     embedding_base_url: Optional[str] = Query(None),
     embedding_key_env: Optional[str] = Query(None),
     reranker_provider: Optional[str] = Query(None),
     reranker_model: Optional[str] = Query(None),
-    enable_reranking: Optional[bool] = Query(None),
+    enable_reranking: Optional[str] = Query(None),
     query_analyzer: Optional[str] = Query(None),
     recall_prefer_observations: Optional[bool] = Query(None),
     decision_provider: Optional[str] = Query(None),
@@ -3240,6 +3506,33 @@ def update_settings(
         return {"ok": False, "error": "query_analyzer must be one of " + ", ".join(QUERY_ANALYZERS)}
     if recency_decay_function is not None and recency_decay_function not in ("", "linear", "exponential"):
         return {"ok": False, "error": "recency_decay_function must be linear or exponential."}
+    enable_reranking_value: Optional[bool] = None
+    if enable_reranking is not None:
+        reranking_value = enable_reranking.strip().lower()
+        if not reranking_value:
+            enable_reranking_value = None
+        elif reranking_value in ("1", "true", "t", "yes", "y", "on"):
+            enable_reranking_value = True
+        elif reranking_value in ("0", "false", "f", "no", "n", "off"):
+            enable_reranking_value = False
+        else:
+            return {"ok": False, "error": "enable_reranking must be true, false, or empty for the Hindsight default."}
+        if settings.get("enable_reranking") != enable_reranking_value:
+            settings["enable_reranking"] = enable_reranking_value
+            changed.append("enable_reranking")
+    if llm_strict_schema is not None:
+        strict_schema_value = llm_strict_schema.strip().lower()
+        if not strict_schema_value:
+            parsed_strict_schema: Optional[bool] = None
+        elif strict_schema_value in ("1", "true", "t", "yes", "y", "on"):
+            parsed_strict_schema = True
+        elif strict_schema_value in ("0", "false", "f", "no", "n", "off"):
+            parsed_strict_schema = False
+        else:
+            return {"ok": False, "error": "llm_strict_schema must be true, false, or empty for the provider default."}
+        if settings.get("llm_strict_schema") != parsed_strict_schema:
+            settings["llm_strict_schema"] = parsed_strict_schema
+            changed.append("llm_strict_schema")
     nullable_str_keys = {"embedding_provider", "embedding_model", "embedding_base_url", "embedding_key_env",
                          "reranker_provider", "reranker_model", "query_analyzer",
                          "decision_provider", "decision_model", "decision_base_url", "decision_key_env",
@@ -3298,14 +3591,12 @@ def update_settings(
                        ("llm_max_concurrent", llm_max_concurrent),
                        ("llm_timeout_seconds", llm_timeout_seconds),
                        ("llm_cache_affinity", llm_cache_affinity),
-                       ("llm_strict_schema", llm_strict_schema),
                        ("embedding_provider", embedding_provider),
                        ("embedding_model", embedding_model),
                        ("embedding_base_url", embedding_base_url),
                        ("embedding_key_env", embedding_key_env),
                        ("reranker_provider", reranker_provider),
                        ("reranker_model", reranker_model),
-                       ("enable_reranking", enable_reranking),
                        ("query_analyzer", query_analyzer),
                        ("recall_prefer_observations", recall_prefer_observations),
                        ("decision_provider", decision_provider),
@@ -3483,9 +3774,9 @@ def versions_diff(snapshot: str = Query(...)) -> Dict[str, Any]:
 @router.api_route("/versions/{action}", methods=["POST"])
 def versions_action(action: str, version: Optional[str] = Query(None),
                     snapshot: Optional[str] = Query(None),
-                    profile: Optional[str] = Query(None)) -> Dict[str, Any]:
+                    install_profile: Optional[str] = Query(None)) -> Dict[str, Any]:
     if action == "upgrade":
-        return _upgrade(version, profile=profile)
+        return _upgrade(version, install_profile=install_profile)
     if action == "rollback":
         return _rollback(snapshot or "")
     if action == "prune-cache":

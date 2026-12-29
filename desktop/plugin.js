@@ -39,7 +39,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
 
 const PLUGIN_ID = 'hindsight-daemon'
-const VERSION = '0.11.1'
+const VERSION = '__PLUGIN_VERSION__'
 const ROUTE = '/hindsight'
 const MUTED = { color: 'var(--ui-text-secondary)' }
 const BORDER = { borderColor: 'var(--ui-stroke-secondary)' }
@@ -98,6 +98,8 @@ function createApi(ctx) {
     uiStart: () => call('/ui/start', null, 240_000),
     uiStop: () => call('/ui/stop', null, 30_000),
     insights: params => call('/insights', params, 90_000),
+    insightsDismissFailed: params => ctx.rest(withQuery('/insights/failed/dismiss', params), { method: 'POST', timeoutMs: 180_000 }),
+    insightsRestoreFailed: params => ctx.rest(withQuery('/insights/failed/restore', params), { method: 'POST', timeoutMs: 30_000 }),
     usage: params => call('/usage', params, 30_000),
     traces: params => call('/traces', params, 30_000),
     logsClear: params => ctx.rest(withQuery('/logs/clear', params), { method: 'POST', timeoutMs: 30_000 }),
@@ -276,7 +278,7 @@ const COMMON_DEFENSE_EXCLUDES = [
 ]
 
 function BankCard({ api, running }) {
-  const [bank] = useState('')
+  const [bank, setBank] = useState('')
   const q = useQuery({ queryKey: [PLUGIN_ID, 'bank', bank], queryFn: () => api.bank({ bank: bank || undefined }), enabled: Boolean(running), refetchOnWindowFocus: false })
   const d = q.data
   const bankForm = data => data?.ok ? {
@@ -291,6 +293,11 @@ function BankCard({ api, running }) {
   const [showDryRun, setShowDryRun] = useState(false)
   const [sampleText, setSampleText] = useState('We switched our local Hindsight setup to hindsight-ai/hs-rerank-1 and configured Ollama on port 11434 as automatic failover when Unsloth Studio on port 8888 is offline.')
   const [sampleContext, setSampleContext] = useState('')
+  useEffect(() => {
+    if (!d?.banks?.length) return
+    const preferred = d.banks.includes(d.bank_id) ? d.bank_id : d.banks[0]
+    if (!d.banks.includes(bank)) setBank(preferred)
+  }, [d?.banks?.join('|'), d?.bank_id, bank])
   useEffect(() => { if (d?.ok) setForm(bankForm(d)) }, [q.dataUpdatedAt])
   const save = useMutation({
     mutationFn: async () => {
@@ -345,7 +352,11 @@ function BankCard({ api, running }) {
     title: 'Bank behaviour & Memory Defense',
     subtitle: 'Configure missions, extraction rules, sensitive-data pattern exclusions, and scoped reflect directives.',
     icon: 'shield',
-    aside: d?.bank_id ? jsx(Badge, { variant: 'outline', children: `bank: ${d.bank_id}` }) : null,
+    aside: d?.banks?.length ? jsx(NativeSelect, {
+      value: bank || d.bank_id,
+      onValueChange: setBank,
+      options: d.banks.map(id => ({ value: id, label: id }))
+    }) : d?.bank_id ? jsx(Badge, { variant: 'outline', children: `bank: ${d.bank_id}` }) : null,
     children: !running ? jsx(EmptyState, { title: 'Start the daemon to edit bank settings.' })
       : q.isLoading ? jsx(GlyphSpinner, {})
       : q.error || d?.ok === false ? jsx(ErrorState, { title: 'Could not load bank settings', description: message(q.error) || d?.error })
@@ -788,6 +799,7 @@ function LifecycleCard({ api, status, onDone }) {
     mutationFn: async () => {
       try {
         const res = await api.settings(form)
+        if (res?.ok === false) return res
         if (status?.running) await api.daemon('restart')
         return res
       } finally {
@@ -1010,16 +1022,21 @@ const INSTALL_PROFILE_OPTIONS = [
   { id: 'slim', value: 'slim', label: 'Slim (hindsight-api-slim)' }
 ]
 
+function installProfileValue(value) {
+  const selected = typeof value === 'string' ? value : value?.value ?? value?.id ?? value?.target?.value
+  return selected === 'slim' ? 'slim' : 'full'
+}
+
 function VersionsCard({ api, onDone }) {
   const v = useQuery({ queryKey: [PLUGIN_ID, 'versions'], queryFn: api.versions, staleTime: 300_000, refetchOnWindowFocus: false })
   const d = v.data
   const [target, setTarget] = useState(() => d?.latest || '')
-  const [installProfile, setInstallProfile] = useState(() => d?.install_profile || 'full')
+  const [installProfile, setInstallProfile] = useState(() => installProfileValue(d?.install_profile))
   const [snapshot, setSnapshot] = useState(() => d?.snapshots?.[0]?.name || '')
   const [showDiff, setShowDiff] = useState(false)
   const [pendingConfirm, setPendingConfirm] = useState(null)
   useEffect(() => { if (d?.latest && !target) setTarget(d.latest) }, [d?.latest])
-  useEffect(() => { if (d?.install_profile) setInstallProfile(d.install_profile) }, [d?.install_profile])
+  useEffect(() => { if (d?.install_profile) setInstallProfile(installProfileValue(d.install_profile)) }, [d?.install_profile])
   useEffect(() => { if (d?.snapshots?.length && !snapshot) setSnapshot(d.snapshots[0].name) }, [d?.snapshots?.length])
   const diffQuery = useQuery({
     queryKey: [PLUGIN_ID, 'versions-diff', snapshot],
@@ -1039,7 +1056,8 @@ function VersionsCard({ api, onDone }) {
   })
   const installed = d?.installed || {}
   const activeVersion = d?.installed_version || installed['hindsight-all'] || installed['hindsight-api-slim']
-  const isSameInstall = target === activeVersion && installProfile === (d?.install_profile || 'full')
+  const selectedInstallProfile = installProfile === 'slim' ? 'slim' : 'full'
+  const isSameInstall = target === activeVersion && selectedInstallProfile === (d?.install_profile || 'full')
   const confirmRun = (title, description, confirmLabel, fn, destructive = false) =>
     setPendingConfirm({ title, description, confirmLabel, fn, destructive })
   const diffData = diffQuery.data
@@ -1072,20 +1090,20 @@ function VersionsCard({ api, onDone }) {
                 jsx(Field, {
                   label: 'Install profile (#16)',
                   hint: 'Full (hindsight-all) includes local SentenceTransformers embeddings, local cross-encoder reranker (hs-rerank-1), and embedded pg0. Slim (hindsight-api-slim) omits heavy local ML dependencies.',
-                  children: jsx(SegmentedControl, { value: installProfile, onChange: setInstallProfile, options: INSTALL_PROFILE_OPTIONS, sizing: 'content' })
+                  children: jsx(SegmentedControl, { value: selectedInstallProfile, onChange: value => setInstallProfile(installProfileValue(value)), options: INSTALL_PROFILE_OPTIONS, sizing: 'content' })
                 }),
                 jsx(Field, { label: 'Install version', hint: 'Hindsight version to install - the environment is snapshotted first and restored automatically if startup fails.', children: jsx(NativeSelect, { value: target || '', onValueChange: setTarget, options: (d?.available || []).map(x => ({ value: x, label: x === activeVersion ? `${x} (installed)` : x })) }) }),
                 jsx(Button, {
                   disabled: act.isPending || !target || !d?.uv,
                   onClick: () => confirmRun(
-                    `${isSameInstall ? 'Reinstall' : 'Install'} Hindsight ${target} (${installProfile === 'slim' ? 'Slim' : 'Full'})?`,
-                    installProfile === 'slim'
+                    `${isSameInstall ? 'Reinstall' : 'Install'} Hindsight ${target} (${selectedInstallProfile === 'slim' ? 'Slim' : 'Full'})?`,
+                    selectedInstallProfile === 'slim'
                       ? 'Installs hindsight-api-slim (skips local torch/SentenceTransformers models). The daemon stops while packages are replaced and rolls back automatically if startup fails.'
                       : 'Installs hindsight-all (full local-first bundle with local embeddings, reranker, and pg0). The daemon stops while packages are replaced and rolls back automatically if startup fails.',
                     isSameInstall ? 'Reinstall' : 'Install',
-                    () => api.versionAction('upgrade', { version: target, profile: installProfile })
+                    () => api.versionAction('upgrade', { version: target, install_profile: selectedInstallProfile })
                   ),
-                  children: isSameInstall ? 'Reinstall' : installProfile !== (d?.install_profile || 'full') ? `Switch to ${installProfile === 'slim' ? 'Slim' : 'Full'} (${target})` : 'Install'
+                  children: isSameInstall ? 'Reinstall' : selectedInstallProfile !== (d?.install_profile || 'full') ? `Switch to ${selectedInstallProfile === 'slim' ? 'Slim' : 'Full'} (${target})` : 'Install'
                 }),
                 jsx(Button, { onClick: () => window.open(d?.changelog, '_blank'), children: 'Changelog' })
               ]
@@ -1093,7 +1111,7 @@ function VersionsCard({ api, onDone }) {
             jsx('p', {
               className: 'text-xs',
               style: MUTED,
-              children: installProfile === 'slim'
+              children: selectedInstallProfile === 'slim'
                 ? 'Slim (hindsight-api-slim) is only for external DB/API setups - local in-process embeddings and rerankers require Full (hindsight-all).'
                 : 'Full (hindsight-all) is recommended for your local-first setup: includes local embeddings, hs-rerank-1, text2date, and embedded pg0.'
             })
@@ -1263,12 +1281,18 @@ function ModelUsage({ llm }) {
   })
 }
 
-function ItemList({ title, items, render, actionLabel, onAction, pending }) {
+function ItemList({ title, items, render, actionLabel, onAction, pending, headerAction, onHeaderAction, headerPending }) {
   if (!items?.length) return null
   return jsxs('div', {
     className: 'space-y-2',
     children: [
-      jsx('h4', { className: 'text-sm font-semibold', children: title }),
+      jsxs('div', {
+        className: 'flex items-center justify-between gap-2',
+        children: [
+          jsx('h4', { className: 'text-sm font-semibold', children: title }),
+          headerAction ? jsx(Button, { disabled: headerPending, onClick: onHeaderAction, children: headerAction }) : null
+        ]
+      }),
       ...items.map(item => jsxs('div', {
         className: 'flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm',
         style: BORDER,
@@ -1295,10 +1319,25 @@ function HealthCard({ api, running }) {
       try { return await api.insightAction(kind, { id, bank: bank || undefined }) } finally { insights.refetch() }
     }
   })
+  const dismissFailed = useMutation({
+    mutationFn: async () => {
+      try { return await api.insightsDismissFailed({ bank: bank || undefined }) } finally { insights.refetch() }
+    }
+  })
+  const restoreFailed = useMutation({
+    mutationFn: async () => {
+      try { return await api.insightsRestoreFailed({ bank: bank || undefined }) } finally { insights.refetch() }
+    }
+  })
   const reload = () => api.insights({ bank: bank || undefined, refresh: true }).then(() => insights.refetch())
   const d = insights.data
   const b = d?.bank
   const db = d?.database
+  useEffect(() => {
+    if (!d?.banks?.length) return
+    const preferred = d.banks.includes(d.bank_id) ? d.bank_id : d.banks[0]
+    if (!d.banks.includes(bank)) setBank(preferred)
+  }, [d?.banks?.join('|'), d?.bank_id, bank])
 
   return jsx(Card, {
     title: 'Memory health',
@@ -1307,7 +1346,7 @@ function HealthCard({ api, running }) {
     aside: jsxs('div', {
       className: 'flex flex-wrap items-center gap-2',
       children: [
-        d?.banks?.length > 1 ? jsx(NativeSelect, {
+        d?.banks?.length ? jsx(NativeSelect, {
           value: bank || d.bank_id,
           onValueChange: setBank,
           options: d.banks.map(id => ({ value: id, label: id }))
@@ -1362,10 +1401,26 @@ function HealthCard({ api, running }) {
             title: 'Failed background jobs',
             items: d?.failed_operations,
             actionLabel: 'Retry',
-            pending: action.isPending,
+            pending: action.isPending || dismissFailed.isPending || restoreFailed.isPending,
+            headerAction: 'Dismiss failed jobs',
+            headerPending: dismissFailed.isPending || restoreFailed.isPending,
+            onHeaderAction: () => dismissFailed.mutate(),
             onAction: op => action.mutate({ kind: 'retry', id: op.id }),
             render: op => `${op.operation_type} · ${ago(op.updated_at)} · ${op.error_message || 'no error message'}`
           }),
+          jsx('p', {
+            className: 'text-xs',
+            style: MUTED,
+            children: 'Dismissal only hides failed jobs in this Hermes profile; it does not delete Hindsight records or memories.'
+          }),
+          d?.dismissed_failed_count ? jsx(Button, {
+            variant: 'secondary',
+            disabled: restoreFailed.isPending || dismissFailed.isPending,
+            onClick: () => restoreFailed.mutate(),
+            children: restoreFailed.isPending ? 'Restoring…' : `Restore dismissed jobs (${d.dismissed_failed_count})`
+          }) : null,
+          jsx(ActionResult, { mutation: dismissFailed }),
+          jsx(ActionResult, { mutation: restoreFailed }),
           jsx(ItemList, {
             title: 'Conversations with no extracted memories',
             items: d?.empty_documents?.items,
@@ -2676,28 +2731,49 @@ function apiAction(act, action) {
   return act.api.daemon(action)
 }
 
-function ControlPlaneCard({ s, ui, act, showUi, setShowUi }) {
+function ControlPlaneCard({ s, ui, act, showUi, setShowUi, url, openExternal, onStop }) {
+  const [externalError, setExternalError] = useState('')
+  const controlPlaneUrl = url || s?.ui?.url
   return jsx(Card, {
     title: 'Bundled Hindsight Control Plane UI',
     subtitle: 'Embedded Next.js control plane for browsing memory graphs, entities, documents, and pages.',
     icon: 'browser',
-    aside: jsx(Badge, { variant: s?.ui?.running ? 'outline' : 'muted', children: s?.ui?.running ? s.ui.url : 'Not running' }),
+    aside: jsxs('div', {
+      className: 'flex items-center gap-1',
+      children: [
+        jsx(Badge, { variant: s?.ui?.running ? 'outline' : 'muted', children: s?.ui?.running ? controlPlaneUrl : 'Not running' }),
+        s?.ui?.running && controlPlaneUrl ? jsx(CopyButton, {
+          appearance: 'icon', text: controlPlaneUrl, title: 'Copy Control Plane URL'
+        }) : null
+      ]
+    }),
     children: jsxs(Fragment, {
       children: [
         jsxs('div', {
           className: 'flex flex-wrap gap-2',
           children: [
             jsx(Button, { disabled: ui.isPending, onClick: () => ui.mutate(), children: s?.ui?.running ? 'Show embedded UI' : 'Start & embed UI' }),
-            s?.ui?.running ? jsx(Button, { variant: 'secondary', onClick: () => window.open(s.ui.url, '_blank'), children: 'Open in browser' }) : null,
-            s?.ui?.running ? jsx(Button, { variant: 'secondary', onClick: () => { setShowUi(false); act.mutate(() => act.api.uiStop()) }, children: 'Stop UI' }) : null
+            s?.ui?.running ? jsx(Button, {
+              variant: 'secondary',
+              onClick: async () => {
+                setExternalError('')
+                if (!await openExternal(controlPlaneUrl)) setExternalError('Hermes could not open the system browser. Copy the UI URL above and open it manually.')
+              },
+              children: 'Open in browser'
+            }) : null,
+            s?.ui?.running ? jsx(Button, {
+              variant: 'secondary',
+              onClick: () => { setShowUi(false); onStop?.(); act.mutate(() => act.api.uiStop()) },
+              children: 'Stop UI'
+            }) : null
           ]
         }),
+        externalError ? jsx('p', { className: 'text-sm', style: { color: '#f59e0b' }, children: externalError }) : null,
         jsx(ActionResult, { mutation: ui }),
-        showUi && s?.ui?.running
+        showUi && s?.ui?.running && controlPlaneUrl
           ? jsx(SandboxedFrame, {
             title: 'Hindsight UI',
-            src: s.ui.url,
-            sandbox: 'allow-scripts allow-forms allow-downloads',
+            src: controlPlaneUrl,
             style: { width: '100%', height: '75vh', border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, background: 'white' }
           })
           : jsx(EmptyState, { title: 'Start the control plane UI to inspect memory graphs, entity links, and observation trees.' })
@@ -2711,7 +2787,9 @@ function Page({ ctx }) {
   const status = useQuery({ queryKey: [PLUGIN_ID, 'status'], queryFn: api.status, refetchInterval: 10_000 })
   const activeTab = useValue($activeTab)
   const [showUi, setShowUi] = useState(false)
+  const [uiUrl, setUiUrl] = useState('')
   const refresh = () => status.refetch()
+  const openExternal = url => ctx.os ? ctx.os.openExternal(url) : Promise.resolve(false)
   const act = useMutation({ mutationFn: async fn => { try { return await fn() } finally { refresh() } } })
   act.api = api
   const ui = useMutation({
@@ -2719,6 +2797,7 @@ function Page({ ctx }) {
       try {
         const r = await api.uiStart()
         if (r?.ok) {
+          setUiUrl(r.url || '')
           setShowUi(true)
           $activeTab.set('ui')
         }
@@ -2808,7 +2887,10 @@ function Page({ ctx }) {
             activeTab === 'ui' && s ? jsxs('div', {
               className: 'flex flex-col gap-4 pt-2',
               children: [
-                jsx(ControlPlaneCard, { s, ui, act, showUi, setShowUi })
+                jsx(ControlPlaneCard, {
+                  s, ui, act, showUi, setShowUi, url: uiUrl || s.ui?.url, openExternal,
+                  onStop: () => setUiUrl('')
+                })
               ]
             }) : null
           ]

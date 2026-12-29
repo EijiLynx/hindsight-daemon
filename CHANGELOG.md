@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here. The format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.11.2] - 2026-12-29
+
+- Match Hindsight profiles to the active Hermes profile, using an existing profile port or a profile-specific default.
+- Add controls to start, stop, embed and open the Hindsight Control Plane UI.
+- Support bank discovery and selection, and improve failed-job reporting with local dismiss and restore controls.
+- Preserve the selected full or slim install profile during environment upgrades.
+- Allow blank optional settings, including reranking, to reset to Hindsight defaults.
+- Derive the backend and installed UI version from `plugin.yaml`.
+
 ## [0.11.1] - 2026-12-29
 
 - Preserve the configured model API-key environment variable when Hermes records an active model for the same endpoint.

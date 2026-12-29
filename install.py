@@ -46,6 +46,8 @@ TRACKED_FILES = (
     "dashboard/dist/index.js",
     "desktop/plugin.js",
 )
+VERSION_TOKEN = "__PLUGIN_VERSION__"
+VERSIONED_FILES = frozenset(("dashboard/manifest.json", "desktop/plugin.js"))
 
 
 def default_hermes_home() -> Path:
@@ -63,7 +65,15 @@ def default_hermes_home() -> Path:
 def read_version() -> str:
     text = (REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8")
     match = re.search(r"^version:\s*[\"']?([^\"'\s#]+)", text, re.MULTILINE)
-    return match.group(1) if match else "unknown"
+    if not match:
+        raise ValueError(f"Plugin version is missing from {REPO_ROOT / 'plugin.yaml'}")
+    return match.group(1)
+
+
+def _render_versioned_text(text: str, version: str) -> str:
+    if VERSION_TOKEN not in text:
+        raise ValueError(f"Version token is missing from a versioned plugin file (version {version})")
+    return text.replace(VERSION_TOKEN, version)
 
 
 def plugin_targets(hermes_home: Path) -> tuple[Path, Path]:
@@ -139,6 +149,13 @@ def _populate_agent(staged: Path) -> None:
         if not src.exists():
             raise FileNotFoundError(f"missing payload entry in checkout: {src}")
         _copy_entry(src, staged / name)
+    version = read_version()
+    for rel in VERSIONED_FILES:
+        target = staged / rel
+        target.write_text(
+            _render_versioned_text(target.read_text(encoding="utf-8"), version),
+            encoding="utf-8",
+        )
 
 
 def _desktop_marker(agent_target: Path) -> dict:
@@ -160,6 +177,11 @@ def _populate_desktop(marker: dict) -> Callable[[Path], None]:
         if not (src / "plugin.js").is_file():
             raise FileNotFoundError(f"missing desktop plugin in checkout: {src / 'plugin.js'}")
         shutil.copytree(src, staged, dirs_exist_ok=True, ignore=IGNORE)
+        plugin_js = staged / "plugin.js"
+        plugin_js.write_text(
+            _render_versioned_text(plugin_js.read_text(encoding="utf-8"), read_version()),
+            encoding="utf-8",
+        )
         (staged / PACKAGE_MARKER).write_text(
             json.dumps(marker, indent=2) + "\n", encoding="utf-8"
         )
@@ -305,8 +327,16 @@ def cmd_status(hermes_home: Path) -> int:
             installed_file = agent_target / rel
             if not installed_file.is_file():
                 mismatches.append(f"{rel} (missing)")
-            elif repo_file.is_file() and _sha256(repo_file) != _sha256(installed_file):
-                mismatches.append(rel)
+            elif repo_file.is_file():
+                if rel in VERSIONED_FILES:
+                    expected = _render_versioned_text(
+                        repo_file.read_text(encoding="utf-8"), read_version()
+                    )
+                    matches = expected == installed_file.read_text(encoding="utf-8")
+                else:
+                    matches = _sha256(repo_file) == _sha256(installed_file)
+                if not matches:
+                    mismatches.append(rel)
         if mismatches:
             print("  differs from checkout: " + ", ".join(mismatches))
         else:
@@ -328,10 +358,15 @@ def cmd_status(hermes_home: Path) -> int:
             print("  installed  : yes (no .hermes-package.json marker)")
         if not desktop_plugin.is_file():
             print("  plugin.js   : missing")
-        elif _sha256(REPO_ROOT / "desktop" / "plugin.js") == _sha256(desktop_plugin):
-            print("  plugin.js   : matches checkout")
         else:
-            print("  plugin.js   : differs from checkout")
+            expected = _render_versioned_text(
+                (REPO_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8"),
+                read_version(),
+            )
+            if expected == desktop_plugin.read_text(encoding="utf-8"):
+                print("  plugin.js   : matches checkout")
+            else:
+                print("  plugin.js   : differs from checkout")
     else:
         print("  installed  : no")
 

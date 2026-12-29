@@ -3,7 +3,7 @@
   "label": "Hindsight",
   "description": "Hindsight daemon lifecycle (isolated env), model sync and UI embedding.",
   "icon": "Activity",
-  "version": "0.11.1",
+  "version": "__PLUGIN_VERSION__",
   "entry": "dist/index.js",
   "api": "plugin_api.py"
 }
