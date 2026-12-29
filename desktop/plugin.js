@@ -13,7 +13,6 @@ import {
   PALETTE_AREA,
   pluginSettingsHref,
   ROUTES_AREA,
-  SandboxedFrame,
   SearchField,
   SegmentedControl,
   Select,
@@ -31,6 +30,7 @@ import {
   Tip,
   atom,
   host,
+  openPreview,
   useMutation,
   useQuery,
   useValue
@@ -1027,7 +1027,7 @@ function installProfileValue(value) {
   return selected === 'slim' ? 'slim' : 'full'
 }
 
-function VersionsCard({ api, onDone }) {
+function VersionsCard({ api, onDone, openExternal }) {
   const v = useQuery({ queryKey: [PLUGIN_ID, 'versions'], queryFn: api.versions, staleTime: 300_000, refetchOnWindowFocus: false })
   const d = v.data
   const [target, setTarget] = useState(() => d?.latest || '')
@@ -1105,7 +1105,7 @@ function VersionsCard({ api, onDone }) {
                   ),
                   children: isSameInstall ? 'Reinstall' : selectedInstallProfile !== (d?.install_profile || 'full') ? `Switch to ${selectedInstallProfile === 'slim' ? 'Slim' : 'Full'} (${target})` : 'Install'
                 }),
-                jsx(Button, { onClick: () => window.open(d?.changelog, '_blank'), children: 'Changelog' })
+                jsx(Button, { disabled: !d?.changelog, onClick: () => openExternal(d.changelog), children: 'Changelog' })
               ]
             }),
             jsx('p', {
@@ -2731,12 +2731,12 @@ function apiAction(act, action) {
   return act.api.daemon(action)
 }
 
-function ControlPlaneCard({ s, ui, act, showUi, setShowUi, url, openExternal, onStop }) {
+function ControlPlaneCard({ s, ui, act, url, openExternal, onStop }) {
   const [externalError, setExternalError] = useState('')
   const controlPlaneUrl = url || s?.ui?.url
   return jsx(Card, {
     title: 'Bundled Hindsight Control Plane UI',
-    subtitle: 'Embedded Next.js control plane for browsing memory graphs, entities, documents, and pages.',
+    subtitle: 'Next.js control plane for browsing memory graphs, entities, documents, and pages. Opens in the Hermes Browser pane.',
     icon: 'browser',
     aside: jsxs('div', {
       className: 'flex items-center gap-1',
@@ -2752,7 +2752,7 @@ function ControlPlaneCard({ s, ui, act, showUi, setShowUi, url, openExternal, on
         jsxs('div', {
           className: 'flex flex-wrap gap-2',
           children: [
-            jsx(Button, { disabled: ui.isPending, onClick: () => ui.mutate(), children: s?.ui?.running ? 'Show embedded UI' : 'Start & embed UI' }),
+            jsx(Button, { disabled: ui.isPending, onClick: () => ui.mutate(), children: s?.ui?.running ? 'Show in Hermes' : 'Start & show in Hermes' }),
             s?.ui?.running ? jsx(Button, {
               variant: 'secondary',
               onClick: async () => {
@@ -2763,20 +2763,14 @@ function ControlPlaneCard({ s, ui, act, showUi, setShowUi, url, openExternal, on
             }) : null,
             s?.ui?.running ? jsx(Button, {
               variant: 'secondary',
-              onClick: () => { setShowUi(false); onStop?.(); act.mutate(() => act.api.uiStop()) },
+              onClick: () => { onStop?.(); act.mutate(() => act.api.uiStop()) },
               children: 'Stop UI'
             }) : null
           ]
         }),
         externalError ? jsx('p', { className: 'text-sm', style: { color: '#f59e0b' }, children: externalError }) : null,
         jsx(ActionResult, { mutation: ui }),
-        showUi && s?.ui?.running && controlPlaneUrl
-          ? jsx(SandboxedFrame, {
-            title: 'Hindsight UI',
-            src: controlPlaneUrl,
-            style: { width: '100%', height: '75vh', border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, background: 'white' }
-          })
-          : jsx(EmptyState, { title: 'Start the control plane UI to inspect memory graphs, entity links, and observation trees.' })
+        s?.ui?.running ? null : jsx(EmptyState, { title: 'Start the control plane UI to inspect memory graphs, entity links, and observation trees.' })
       ]
     })
   })
@@ -2786,7 +2780,6 @@ function Page({ ctx }) {
   const api = useMemo(() => createApi(ctx), [ctx])
   const status = useQuery({ queryKey: [PLUGIN_ID, 'status'], queryFn: api.status, refetchInterval: 10_000 })
   const activeTab = useValue($activeTab)
-  const [showUi, setShowUi] = useState(false)
   const [uiUrl, setUiUrl] = useState('')
   const refresh = () => status.refetch()
   const openExternal = url => ctx.os ? ctx.os.openExternal(url) : Promise.resolve(false)
@@ -2798,8 +2791,8 @@ function Page({ ctx }) {
         const r = await api.uiStart()
         if (r?.ok) {
           setUiUrl(r.url || '')
-          setShowUi(true)
           $activeTab.set('ui')
+          if (r.url) openPreview({ kind: 'url', label: 'Hindsight UI', source: r.url, url: r.url })
         }
         return r
       } finally { refresh() }
@@ -2817,6 +2810,11 @@ function Page({ ctx }) {
       children: [
         status.isLoading && !s ? jsx(GlyphSpinner, {}) : null,
         status.error ? jsx(ErrorState, { title: 'Backend unavailable', description: message(status.error) }) : null,
+        s?.version && s.version !== VERSION ? jsx('div', {
+          className: 'rounded-lg border p-3 text-xs',
+          style: { ...BORDER, borderColor: '#f59e0b', background: 'rgba(245, 158, 11, 0.08)' },
+          children: `This page is v${VERSION} but the running backend is v${s.version}. Run "hermes gateway restart", then reopen Hermes Desktop.`
+        }) : null,
         s?.warnings?.length ? jsx('div', {
           className: 'rounded-lg border p-3 text-xs space-y-1',
           style: { ...BORDER, borderColor: '#f59e0b', background: 'rgba(245, 158, 11, 0.08)' },
@@ -2879,7 +2877,7 @@ function Page({ ctx }) {
               className: 'flex flex-col gap-4 pt-2',
               children: [
                 jsx(LifecycleCard, { api, status: s, onDone: refresh }),
-                jsx(VersionsCard, { api, onDone: refresh }),
+                jsx(VersionsCard, { api, onDone: refresh, openExternal }),
                 jsx(EnvCard, { api, status: s, onDone: refresh })
               ]
             }) : null,
@@ -2888,7 +2886,7 @@ function Page({ ctx }) {
               className: 'flex flex-col gap-4 pt-2',
               children: [
                 jsx(ControlPlaneCard, {
-                  s, ui, act, showUi, setShowUi, url: uiUrl || s.ui?.url, openExternal,
+                  s, ui, act, url: uiUrl || s.ui?.url, openExternal,
                   onStop: () => setUiUrl('')
                 })
               ]
@@ -2902,6 +2900,7 @@ function Page({ ctx }) {
 
 function SettingsSectionView({ ctx, section }) {
   const api = useMemo(() => createApi(ctx), [ctx])
+  const openExternal = url => ctx.os ? ctx.os.openExternal(url) : Promise.resolve(false)
   const status = useQuery({ queryKey: [PLUGIN_ID, 'status'], queryFn: api.status, refetchInterval: 15_000 })
   const refresh = () => status.refetch()
   const act = useMutation({ mutationFn: async fn => { try { return await fn() } finally { refresh() } } })
@@ -2933,7 +2932,7 @@ function SettingsSectionView({ ctx, section }) {
       section === 'runtime' && s ? jsxs(Fragment, {
         children: [
           jsx(LifecycleCard, { api, status: s, onDone: refresh }),
-          jsx(VersionsCard, { api, onDone: refresh }),
+          jsx(VersionsCard, { api, onDone: refresh, openExternal }),
           jsx(EnvCard, { api, status: s, onDone: refresh })
         ]
       }) : null

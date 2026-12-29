@@ -121,7 +121,7 @@ After installing, enable the plugin (if not already enabled):
 - `hermes plugins enable hindsight-daemon`, or
 - `python install.py --enable`
 
-Then restart Hermes Desktop (or rescan plugins). Close Hermes Desktop before re-installing if Windows reports that a plugin file is in use.
+`install.py` also reloads the running Hermes backend, restarting the gateway when the gateway serves the plugin API. Hermes refuses that restart while chats or jobs are running. If the installer prints `Backend not reloaded`, run `hermes gateway restart` when they finish: the gateway keeps running after Hermes Desktop closes, so reopening the app alone leaves the old backend in place. Then restart Hermes Desktop to load the new page. Close Hermes Desktop before re-installing if Windows reports that a plugin file is in use.
 
 ### `install.py` options
 
@@ -133,6 +133,7 @@ Then restart Hermes Desktop (or rescan plugins). Close Hermes Desktop before re-
 | `python install.py --uninstall --purge-data` | Also delete `<hermes-home>/plugin-data/hindsight-daemon/` |
 | `python install.py --enable` | After install, run `hermes plugins enable hindsight-daemon` |
 | `python install.py --no-desktop` | Update only the agent half (skip the Desktop copy) |
+| `python install.py --no-reload` | Do not reload the running Hermes backend or restart its gateway |
 | `python install.py --dry-run` | Print target paths without changing files |
 | `python install.py --hermes-home PATH` | Target a non-default Hermes home |
 
@@ -143,8 +144,8 @@ Uninstalling does **not** remove the isolated Hindsight virtualenv, the pg0 data
 ## Development workflow
 
 1. Edit the files in this repository.
-2. Run `python install.py` to refresh the Hermes copies.
-3. Restart / rescan Hermes Desktop to load the new backend and desktop plugin.
+2. Run `python install.py` to refresh the Hermes copies and reload the running backend.
+3. Restart Hermes Desktop to load the new desktop plugin.
 4. Check with `python install.py --status`.
 
 Notes:
@@ -204,7 +205,7 @@ The plugin keeps this in managed `local_external` mode, pointing Hermes at `http
 
 ### Control Plane UI
 
-Use **Hindsight → Control Plane → Start & embed UI** to start the UI against the daemon for the active Hermes profile. The Desktop preview uses Hermes' sandboxed Browser frame; if that frame does not render in a particular Desktop build, choose **Open in browser**. The UI URL shown in the card is the address discovered from the running UI, not an assumed port.
+Use **Hindsight → Control Plane → Start & show in Hermes** to start the UI against the daemon for the active Hermes profile and open it in the Hermes Browser pane. **Open in browser** opens it in the system browser instead. The UI URL shown in the card is the address discovered from the running UI, not an assumed port.
 
 The standalone npm Control Plane does not require a global install: `npx` downloads/runs the UI package. It does **not** install or start the Hindsight API. Start the plugin-managed daemon first, then point the standalone UI at the `api_url` in the active profile's `hindsight/config.json` (normally the daemon's `http://127.0.0.1:<daemon_port>` URL):
 

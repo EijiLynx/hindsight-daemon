@@ -236,7 +236,79 @@ def _enable_plugin(hermes_home: Path) -> int:
     return proc.returncode
 
 
-def cmd_install(hermes_home: Path, *, desktop: bool, dry_run: bool, enable: bool) -> int:
+def _reload_command(cli: str, env: dict) -> Optional[list[str]]:
+    """Hermes' own interpreter and bootstrap, running its plugin activation instead of its CLI."""
+    proc = subprocess.run([cli, "--print-runtime-command"], env=env, text=True, capture_output=True, timeout=60)
+    if proc.returncode != 0:
+        return None
+    command = json.loads(proc.stdout)
+    bootstrap, marker, _ = command[-1].rpartition("runpy.run_module(")
+    if not marker:
+        return None
+    code = (
+        "import json; from hermes_cli.plugins_activation import activate_plugin_now; "
+        f"print(json.dumps(activate_plugin_now({PLUGIN_ID!r}, in_process=False), default=str))"
+    )
+    return [*command[:-1], bootstrap + code]
+
+
+def _restart_gateway(cli: str, env: dict) -> bool:
+    """Restart the gateway. Without a terminal or --yes, Hermes refuses while chats or jobs are running."""
+    print("  restarting the Hermes gateway, which serves the plugin API")
+    # A file, not a pipe: the new gateway can inherit a pipe and keep it open for as long as it runs.
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.run([cli, "gateway", "restart", "--detach"], env=env, stdin=subprocess.DEVNULL,
+                              stdout=output, stderr=subprocess.STDOUT, timeout=300)
+        if proc.returncode == 0:
+            print("  restarted the Hermes gateway")
+            return True
+        output.seek(0)
+        text = output.read().decode("utf-8", errors="replace")
+    print("\n".join(f"    {line}" for line in text.encode("ascii", "replace").decode().strip().splitlines()))
+    return False
+
+
+def _reload_running_backend(hermes_home: Path) -> bool:
+    """Make a running Hermes import the new plugin_api.py; it otherwise serves the old one until it restarts."""
+    env = dict(os.environ)
+    env["HERMES_HOME"] = str(hermes_home)
+    problem = "no running Hermes backend answered"
+    try:
+        cli = _find_hermes_cli(hermes_home)
+        command = _reload_command(cli, env) if cli else None
+        if command is None:
+            problem = "this Hermes version has no live plugin reload" if cli else "could not find the hermes CLI"
+        else:
+            proc = subprocess.run(command, env=env, text=True, capture_output=True, timeout=180)
+            lines = (proc.stdout or "").strip().splitlines()
+            if proc.returncode != 0 or not lines:
+                problem = f"the reload exited with status {proc.returncode}"
+            else:
+                result = json.loads(lines[-1])
+                activation = result.get("activation") or {}
+                live = activation.get("live_now")
+                if result.get("backend_error"):
+                    problem = f"the backend reported: {result['backend_error']}"
+                elif PLUGIN_ID in (activation.get("dashboard_api_failed") or []):
+                    problem = "the new plugin_api.py did not load; the old version is still being served"
+                elif live is not None:
+                    remounted = PLUGIN_ID in (live.get("dashboard_apis") or [])
+                    print("  reloaded the running Hermes backend" if remounted
+                          else "  running Hermes backend is already up to date")
+                    return True
+                elif result.get("gateway_reloaded"):
+                    # A gateway hosting the API itself reloads hooks only, never the mounted routes.
+                    if _restart_gateway(cli, env):
+                        return True
+                    problem = "the gateway did not restart"
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, LookupError, AttributeError) as exc:
+        problem = f"{type(exc).__name__} while asking Hermes to reload"
+    print(f"  ! Backend not reloaded: {problem}.")
+    print("    If Hermes is running, run `hermes gateway restart`. Closing the Desktop window does not stop the gateway.")
+    return False
+
+
+def cmd_install(hermes_home: Path, *, desktop: bool, dry_run: bool, enable: bool, reload: bool = True) -> int:
     agent_target, desktop_target = plugin_targets(hermes_home)
     missing = [name for name in PAYLOAD if not (REPO_ROOT / name).exists()]
     if missing:
@@ -279,7 +351,10 @@ def cmd_install(hermes_home: Path, *, desktop: bool, dry_run: bool, enable: bool
     if enable:
         status = _enable_plugin(hermes_home)
 
-    print("Restart or rescan plugins in Hermes Desktop to load the updated plugin.")
+    if reload:
+        _reload_running_backend(hermes_home)
+
+    print("Restart Hermes Desktop to load the updated plugin page.")
     return status
 
 
@@ -388,6 +463,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                         help="with --uninstall, also delete <hermes-home>/plugin-data/hindsight-daemon")
     parser.add_argument("--enable", action="store_true", help="after install, run `hermes plugins enable hindsight-daemon`")
     parser.add_argument("--no-desktop", action="store_true", help="skip publishing the desktop half")
+    parser.add_argument("--no-reload", action="store_true",
+                        help="do not reload the running Hermes backend or restart its gateway")
     parser.add_argument("--dry-run", action="store_true", help="show target paths without changing files")
     return parser.parse_args(argv)
 
@@ -399,7 +476,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return cmd_status(hermes_home)
     if args.uninstall:
         return cmd_uninstall(hermes_home, purge_data=args.purge_data)
-    return cmd_install(hermes_home, desktop=not args.no_desktop, dry_run=args.dry_run, enable=args.enable)
+    return cmd_install(hermes_home, desktop=not args.no_desktop, dry_run=args.dry_run, enable=args.enable,
+                       reload=not args.no_reload)
 
 
 if __name__ == "__main__":

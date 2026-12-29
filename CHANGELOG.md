@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. The format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.11.3] - 2026-12-29
+
+- `install.py` reloads the running Hermes backend, or restarts its gateway when idle, instead of leaving the previous `plugin_api.py` in service; skip with `--no-reload`.
+- Open the Control Plane in the Hermes Browser pane. The sandboxed frame blocked its storage and API requests.
+- Warn when the running backend and the Desktop page are different versions.
+- Open the Hindsight changelog through Hermes, which blocks `window.open`.
+
 ## [0.11.2] - 2026-12-29
 
 - Match Hindsight profiles to the active Hermes profile, using an existing profile port or a profile-specific default.
